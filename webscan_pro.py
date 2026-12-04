@@ -800,7 +800,7 @@ def discover_injectable(url, max_pages=40):
     except Exception:
         pass
 
-    result = {"get": list(get_targets.values()), "forms": forms}
+    result = {"get": list(get_targets.values()), "forms": forms, "pages": sorted(visited)}
     _DISCOVERY_CACHE[base_key] = result
     return result
 
@@ -880,6 +880,46 @@ def probe_sqli_targets(url):
                     "url": ep.split("?")[0],
                     "evidence": f"Error signature '{hit}' appeared only after injection of {pl!r} in '{pname}'.",
                     "curl_cmd": f"curl -s '{ep.split('?')[0]}?{pname}={quote(str(clean)+pl)}'"})
+                break
+        if found:
+            continue
+        # Boolean-based blind: a TRUE condition should render like the clean page
+        # while a FALSE condition renders differently. Two independent pairs must
+        # agree, so a page that merely varies on its own cannot trigger this.
+        import difflib
+        def _sim(a, b):
+            return difflib.SequenceMatcher(None, a[:3000], b[:3000]).ratio()
+        _bool_ctx = [
+            ("string", "' AND '1'='1'-- -", "' AND '1'='2'-- -", "' AND '8'='8'-- -", "' AND '8'='9'-- -"),
+            ("numeric", " AND 1=1", " AND 1=2", " AND 8=8", " AND 8=9"),
+        ]
+        for ctx, t1, f1, t2, f2 in _bool_ctx:
+            rt1 = _ep_request(ep, params, pname, str(clean) + t1, method)
+            rf1 = _ep_request(ep, params, pname, str(clean) + f1, method)
+            if rt1 is None or rf1 is None:
+                continue
+            if not (_sim(base.text, rt1.text) > 0.95 and _sim(base.text, rf1.text) < 0.90
+                    and _sim(rt1.text, rf1.text) < 0.90):
+                continue
+            # Confirm with a second, different constant pair before reporting.
+            rt2 = _ep_request(ep, params, pname, str(clean) + t2, method)
+            rf2 = _ep_request(ep, params, pname, str(clean) + f2, method)
+            if rt2 is None or rf2 is None:
+                continue
+            if _sim(base.text, rt2.text) > 0.95 and _sim(rt2.text, rf2.text) < 0.90:
+                found = True
+                loc = f"{method} {ep.split('?')[0]} [{pname}]"
+                vuln(f"Blind SQLi (boolean-based, {ctx}) {loc} — TRUE/FALSE pages differ consistently", "Critical")
+                add("sqli", {"param": pname, "payload": f"{t1} / {f1}", "db_type": f"Blind/Boolean ({ctx})",
+                    "confirmed": True, "severity": "Critical",
+                    "title": f"Blind SQL Injection — Boolean-based CONFIRMED [{pname}]",
+                    "description": f"At {ep.split('?')[0]} ({method}), parameter '{pname}' alters the query logic: a "
+                                   f"TRUE condition ({t1.strip()}) returns the normal page while a FALSE condition "
+                                   f"({f1.strip()}) returns a different page, confirmed with a second constant pair.",
+                    "recommendation": "Use parameterized queries / prepared statements. Never concatenate input into SQL.",
+                    "url": ep.split("?")[0],
+                    "evidence": f"sim(base,TRUE)>0.95, sim(base,FALSE)<0.90 for two independent pairs in {ctx} context.",
+                    "curl_cmd": f"curl -s '{ep.split('?')[0]}?{pname}={quote(str(clean)+t1)}'  # vs  {quote(str(clean)+f1)}"})
                 break
         if found:
             continue
@@ -8469,34 +8509,80 @@ def dom_xss_scan(url):
         "URLSearchParams", "history.pushState",
     ]
 
-    # Collect all JS file URLs from the page
-    js_urls = []
+    # Pages to analyse: entry URL + discovered same-origin HTML endpoints, so DOM
+    # sinks on linked pages (not only the entry page) are covered.
+    _dom_pages = [url]
     try:
-        r = rget(url)
-        page_src = r.text
+        _disc = discover_injectable(url)
+        _dom_pages += _disc.get("pages", [])
+        _dom_pages += [e for e, _ in _disc["get"]] + [f["url"] for f in _disc["forms"]]
+        _dom_pages += list(globals().get("CRAWLED_URLS", set()))
+    except Exception:
+        pass
+    _seen_pg, _pages = set(), []
+    for _p in _dom_pages:
+        _k = _p.split("#")[0]
+        if _k not in _seen_pg:
+            _seen_pg.add(_k); _pages.append(_p)
+    _pages = _pages[:15]
 
-        # Inline script analysis
+    # Specific source→sink taint pairs (regex). When both sides appear in the
+    # same script, attacker-controlled input can reach an execution sink.
+    _TAINT_PAIRS = [
+        (r'location\.hash', r'\.innerHTML\s*=|\.outerHTML\s*=|document\.write|insertAdjacentHTML|\.html\s*\('),
+        (r'location\.search', r'\.innerHTML\s*=|document\.write|\.html\s*\(|eval\s*\('),
+        (r'location\.href|document\.URL|document\.documentURI', r'\.innerHTML\s*=|document\.write|eval\s*\('),
+        (r'document\.referrer', r'\.innerHTML\s*=|document\.write'),
+        (r'window\.name', r'\.innerHTML\s*=|eval\s*\('),
+        (r'URLSearchParams|[.\[]get\(', r'\.innerHTML\s*=|document\.write|\.html\s*\(|eval\s*\('),
+        (r'postMessage|event\.data', r'\.innerHTML\s*=|eval\s*\(|document\.write'),
+    ]
+    def _dom_param(script):
+        m = re.search(r'''(?:URLSearchParams[^;]*?\.get\(|getParameter\(|[?&])\s*['"]?([A-Za-z0-9_\-]{1,32})['"]?''', script)
+        return m.group(1) if m else None
+
+    js_urls = []
+    for _page_url in _pages:
+        try:
+            page_src = rget(_page_url).text
+        except Exception:
+            continue
         inline_scripts = re.findall(r'<script[^>]*>(.*?)</script>', page_src, re.DOTALL | re.IGNORECASE)
-        for script in inline_scripts[:10]:
-            found_sources = [s for s in SOURCES if s in script]
-            found_sinks   = [s for s in SINKS if s in script]
-            if found_sources and found_sinks:
-                _add("DOM XSS — Inline Script Source→Sink Chain", "High",
-                     "dom_xss", url, "A03:2021", "CWE-79",
-                     f"Inline script contains both dangerous sources {found_sources} and "
-                     f"sinks {found_sinks} → potential DOM-based XSS if source flows to sink.",
-                     f"Inline script: sources={found_sources}, sinks={found_sinks}",
-                     7.5, f"Source→Sink: {found_sources[0]} → {found_sinks[0]}")
+        for script in inline_scripts[:12]:
+            matched = None
+            for src_pat, sink_pat in _TAINT_PAIRS:
+                sm, km = re.search(src_pat, script, re.I), re.search(sink_pat, script, re.I)
+                if sm and km:
+                    matched = (sm.group(0), km.group(0)); break
+            if matched:
+                pname = _dom_param(script)
+                via = f" via parameter '{pname}'" if pname else ""
+                _add(f"DOM-based XSS — {matched[0]} → {matched[1].strip()}{via}", "High",
+                     "dom_xss", _page_url, "A03:2021", "CWE-79",
+                     f"Inline script passes attacker-controllable source '{matched[0]}'{via} into the "
+                     f"client-side sink '{matched[1].strip()}', which executes markup/JS in the victim's "
+                     "browser (no server-side reflection needed).",
+                     f"source={matched[0]} sink={matched[1].strip()} param={pname}",
+                     7.5, f"Source→Sink: {matched[0]} → {matched[1].strip()}")
+            else:
+                # Weaker signal: source and sink both present but not an obvious pair.
+                found_sources = [s for s in SOURCES if s in script]
+                found_sinks   = [s for s in SINKS if s in script]
+                if found_sources and found_sinks:
+                    _add("DOM XSS — Inline Script Source/Sink Present (review)", "Medium",
+                         "dom_xss", _page_url, "A03:2021", "CWE-79",
+                         f"Inline script contains dangerous sources {found_sources} and sinks {found_sinks}; "
+                         "verify whether the source flows to the sink.",
+                         f"Inline script: sources={found_sources}, sinks={found_sinks}",
+                         5.5, f"Source/Sink: {found_sources[0]} + {found_sinks[0]}")
 
         # Collect external JS URLs
         js_srcs = re.findall(r'<script[^>]+src=["\']([^"\']+\.js(?:\?[^"\']*)?)["\']',
                              page_src, re.IGNORECASE)
         for src in js_srcs[:20]:
-            full_url = urljoin(url, src)
-            if urlparse(full_url).netloc == urlparse(url).netloc:
+            full_url = urljoin(_page_url, src)
+            if urlparse(full_url).netloc == urlparse(url).netloc and full_url not in js_urls:
                 js_urls.append(full_url)
-    except Exception:
-        pass
 
     # Analyze each same-origin JS file
     for js_url in js_urls[:10]:
