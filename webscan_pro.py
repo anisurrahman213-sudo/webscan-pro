@@ -5491,34 +5491,93 @@ def post_inject_scan(url):
 def stored_xss_scan(url):
     if _module_skip("stored_xss"): info("Skipping stored XSS (already done)"); return
     section("MODULE 27 — STORED XSS TESTING","💾")
-    MARKER = "WSPROBE_XSS_7x9z"
-    STORED_PAYLOADS = [
-        f"<script>alert('{MARKER}')</script>",
-        f"<img src=x onerror=alert('{MARKER}')>",
-        f"<svg onload=alert('{MARKER}')>",
-        f"'\"><script>alert('{MARKER}')</script>",
-        f"<details open ontoggle=alert('{MARKER}')>",
-    ]
-    POST_PATHS = ["/comment", "/guestbook", "/feedback", "/forum/post",
-                  "/search", "/contact", "/message", "/review"]
     base = url.rstrip("/")
-    for path in POST_PATHS:
-        for payload in STORED_PAYLOADS[:2]:
+    # Unique token so a hit is unambiguous; markup must survive UN-encoded, which
+    # is what separates a stored XSS from a store that correctly HTML-escapes.
+    token = "wsst" + hashlib.md5(f"{url}{time.time()}".encode()).hexdigest()[:8]
+    MARKUPS = [f"<svg onload=alert('{token}')>", f"<img src=x onerror=alert('{token}')>"]
+
+    disc = {}
+    try:
+        disc = discover_injectable(url)
+    except Exception:
+        pass
+    forms = list(disc.get("forms", []))
+    FALLBACK_PATHS = ["/comment", "/comments", "/guestbook", "/feedback", "/contact",
+                      "/message", "/review", "/post", "/posts", "/forum/post"]
+    COMMON_FIELDS = ["comment", "message", "text", "content", "body", "name",
+                     "title", "description", "review", "feedback", "author"]
+
+    # Pages where stored content might surface on a later GET.
+    view_pages = {url}
+    view_pages.update(disc.get("pages", []))
+    view_pages.update(f["url"] for f in forms)
+    for p in FALLBACK_PATHS:
+        view_pages.add(base + p)
+    view_pages = list(view_pages)[:14]
+
+    found = False
+
+    def _recheck(where_submitted, field):
+        """After submission, GET each view page and look for un-encoded markup."""
+        for vp in view_pages:
             try:
-                # Submit
-                r1 = rpost(base + path, data={"message": payload, "comment": payload,
-                                               "content": payload, "text": payload}, timeout=8)
-                # Retrieve
-                r2 = rget(base + path, timeout=TIMEOUT)
-                if MARKER in r2.text:
-                    vuln(f"Stored XSS at {path}", "Critical")
-                    add("stored_xss", {"path": path, "payload": payload, "severity": "Critical",
-                        "title": f"Stored XSS at {base+path}",
-                        "description": f"Stored XSS payload persisted and reflected at {path}.",
-                        "recommendation": "HTML-encode stored content before rendering. Implement CSP. Use DOMPurify on the client side."})
-                    break
+                txt = rget(vp, timeout=TIMEOUT).text
             except Exception:
-                pass
+                continue
+            hit = next((m for m in MARKUPS if m in txt), None)
+            if hit:
+                vuln(f"Stored XSS — payload submitted to {where_submitted} surfaces un-encoded at {vp}", "Critical")
+                add("stored_xss", {"path": where_submitted, "surfaced_at": vp, "field": field,
+                    "payload": hit, "confirmed": True, "severity": "Critical",
+                    "title": "Stored (Persistent) XSS CONFIRMED",
+                    "description": f"A payload submitted to '{where_submitted}' (field '{field}') is stored and later "
+                                   f"served un-encoded at {vp}, so it executes for every visitor of that page.",
+                    "recommendation": "HTML-encode stored content on output. Apply a strict Content-Security-Policy. Sanitize with a vetted library (e.g. DOMPurify).",
+                    "evidence": f"Un-encoded markup {hit!r} present in a fresh GET of {vp}.",
+                    "curl_cmd": f"curl -s '{vp}' | grep -F \"{token}\""})
+                return True
+        return False
+
+    # 1) Discovered forms — submit markup into each field, then re-check view pages.
+    for f in forms[:6]:
+        if found:
+            break
+        method = f.get("method", "GET").upper()
+        action = f["url"]
+        fields = f.get("params", []) or COMMON_FIELDS
+        for field in fields[:6]:
+            for mk in MARKUPS:
+                data = {fld: "test" for fld in fields}
+                data[field] = mk
+                try:
+                    if method == "POST":
+                        rpost(action, data=data, timeout=8)
+                    else:
+                        tu = urlparse(action)._replace(query=urlencode(data, doseq=True)).geturl()
+                        rget(tu, timeout=8)
+                except Exception:
+                    continue
+            if _recheck(action, field):
+                found = True
+                break
+
+    # 2) Fallback: common submission paths with common field names (POST).
+    if not found:
+        for path in FALLBACK_PATHS:
+            if found:
+                break
+            for mk in MARKUPS:
+                data = {fld: mk for fld in COMMON_FIELDS}
+                try:
+                    rpost(base + path, data=data, timeout=8)
+                except Exception:
+                    continue
+            if _recheck(base + path, "|".join(COMMON_FIELDS[:4]) + "..."):
+                found = True
+
+    if not found:
+        good("No stored XSS detected (no persisted un-encoded markup observed)")
     _module_done("stored_xss")
 
 # ═══ MODULE 28 — HOST HEADER INJECTION ═══════════════════════════
