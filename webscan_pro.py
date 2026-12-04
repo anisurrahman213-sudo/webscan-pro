@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # WebScan Pro v15.0 — Professional Penetration Testing Scanner
 
-import sys, os, re, time, socket, ssl, json, datetime, argparse, hashlib, hmac, subprocess
+import sys, os, re, time, socket, ssl, json, datetime, argparse, hashlib, hmac, subprocess, random
 import urllib3, requests, threading
 from urllib.parse import urlparse, urljoin, quote, parse_qs, urlencode
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -643,6 +643,22 @@ _adapter = requests.adapters.HTTPAdapter(
 )
 _sess.mount("http://",  _adapter)
 _sess.mount("https://", _adapter)
+
+# ─── Aliases used by later scan modules ───────────────────────────
+# Several scan/notification modules reference short aliases that were
+# never defined at module scope. Define them here so those modules work:
+#   SESSION — the shared requests.Session (connection pool)
+#   _up     — urllib.parse.urlparse
+#   _ue     — urllib.parse.quote (URL-encode a single value)
+#   _ur     — urllib.request (used by Telegram/Slack/webhook senders)
+# Note: a couple of LLM helpers locally rebind _ur/_ue to
+# urllib.request/urllib.error inside their own scope; those local
+# imports shadow these globals, so there is no conflict.
+import urllib.request as _ur
+SESSION = _sess
+_up = urlparse
+_ue = quote
+PROXY = None          # set from --proxy in main(); used by fresh-session helpers
 
 _rate_lock = threading.Lock()
 
@@ -6179,6 +6195,8 @@ def main():
 
     # Proxy
     if args.proxy:
+        global PROXY
+        PROXY = args.proxy
         _sess.proxies = {"http": args.proxy, "https": args.proxy}
         info(f"Proxy: {args.proxy}")
 
@@ -6314,7 +6332,7 @@ def main():
     # HTTP Smuggling, Backup Files, Email Security
     section("PHASE 4 — ADVANCED DETECTION (Smuggling · Backup · Email Security)","🔬")
     _adv_tasks = [
-        lambda: _run(http_smuggling_scan, url),
+        lambda: _run(http_request_smuggling_scan, url),
         lambda: _run(backup_file_scan, url),
         lambda: _run(email_security_scan, url, domain),
     ]
