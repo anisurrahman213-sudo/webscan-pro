@@ -3640,8 +3640,19 @@ def check_sensitive(url):
                 sev = "Critical" if kws else ("High" if any(x in path for x in [
                     ".env","config","passwd","shadow","credentials",".git","wp-config",
                     "actuator/env","actuator/dump","actuator/logfile"]) else "Medium")
+                # Files that are meant to be public are only Info when they hold no secrets.
+                _benign = path.lstrip("/").lower() in (
+                    "robots.txt","sitemap.xml","sitemap.xml.gz","security.txt",
+                    ".well-known/security.txt","humans.txt","favicon.ico",
+                    "crossdomain.xml","clientaccesspolicy.xml","manifest.json",
+                    "browserconfig.xml","ads.txt","app-ads.txt")
+                if _benign and not kws:
+                    sev = "Info"
                 kw_note = f" ⚠ SECRETS FOUND: {', '.join(kws[:5])}" if kws else ""
-                vuln(f"[{status}] {path} ({size}B){kw_note}", sev)
+                if sev in ("Critical", "High"):
+                    vuln(f"[{status}] {path} ({size}B){kw_note}", sev)
+                else:
+                    info(f"[{status}] {path} ({size}B){kw_note}")
                 add("sensitive", {"path": path, "status": status, "size": size,
                     "keywords_found": kws, "severity": sev,
                     "title": f"Sensitive File Accessible: {path}",
@@ -3749,6 +3760,12 @@ def dir_bruteforce(url, wordlist=None):
                 # Bump severity for backup extensions
                 if ext in (".bak",".old",".sql",".zip",".tar.gz",".log",".conf") and code == 200:
                     sev = "Critical"
+                # Files meant to be public are Info, not High, when reachable.
+                if (word + ext).lstrip("/").lower() in (
+                        "robots.txt","sitemap.xml","favicon.ico","security.txt",
+                        "humans.txt","crossdomain.xml","clientaccesspolicy.xml",
+                        "manifest.json","browserconfig.xml","ads.txt"):
+                    sev = "Info"
                 note = f"[{code}] {target} ({size}B)"
                 if sev in ("Critical","High"): vuln(note, sev)
                 else: info(note)
@@ -5184,23 +5201,40 @@ def rate_limit_check(url):
     LOGIN_PATH = None
     LOGIN_PATHS = ["/login","/admin/login","/wp-login.php","/signin","/api/login","/auth"]
     base = url.rstrip("/")
+    # A real login endpoint must accept POST and expose a password-style form.
     for path in LOGIN_PATHS:
         try:
             r = rget(base + path, timeout=6)
-            if r.status_code in (200, 405):
+            body_low = r.text.lower()
+            looks_login = ("password" in body_low or "signin" in body_low or "log in" in body_low
+                           or "login" in body_low) and ("<form" in body_low or r.status_code == 405)
+            if r.status_code in (200, 405) and looks_login:
                 LOGIN_PATH = base + path; break
         except Exception:
             pass
+    # Also honour a login form the crawler discovered.
     if not LOGIN_PATH:
-        LOGIN_PATH = url
+        try:
+            for f in discover_injectable(url).get("forms", []):
+                if f.get("method") == "POST" and any(
+                        p.lower() in ("password","passwd","pass","pwd") for p in f.get("params", [])):
+                    LOGIN_PATH = f["url"]; break
+        except Exception:
+            pass
+    if not LOGIN_PATH:
+        info("No login endpoint found — skipping login rate-limit test (not applicable)")
+        _module_done("ratelimit"); return
 
     info(f"Sending 20 rapid login requests to {LOGIN_PATH}")
     blocked = False
+    auth_like = False   # did the endpoint actually behave like a login?
     for i in range(20):
         try:
             r = rpost(LOGIN_PATH,
                       data={"username": f"user{i}", "password": "wrongpassword"},
                       timeout=5)
+            if r.status_code in (200, 302, 400, 401, 403):
+                auth_like = True
             if r.status_code in (429, 503):
                 blocked = True
                 good(f"Rate limiting detected at request {i+1} (HTTP {r.status_code})")
@@ -5215,12 +5249,14 @@ def rate_limit_check(url):
                 break
         except Exception:
             break
-    if not blocked:
+    if not blocked and auth_like:
         vuln("No rate limiting detected — brute-force attack possible", "High")
         add("ratelimit", {"severity": "High",
             "title": "No Rate Limiting on Login Endpoint",
-            "description": "20 rapid login requests were sent without triggering any rate limit or block. An attacker can run unlimited brute-force attempts.",
+            "description": f"20 rapid login requests to {LOGIN_PATH} were sent without triggering any rate limit or block. An attacker can run unlimited brute-force attempts.",
             "recommendation": "Implement rate limiting (max 5 attempts per 15 minutes per IP). Add CAPTCHA after 3 failures. Implement account lockout. Use Fail2Ban or similar."})
+    elif not blocked:
+        info("Login endpoint did not respond to POST like an auth form — skipping rate-limit verdict")
     _module_done("ratelimit")
 
 # ═══ MODULE 24 — GRAPHQL (v9.0: introspection bypass + field suggestion + alias batching) ═
@@ -10043,23 +10079,10 @@ def http2_scan(url):
                 "evidence": f"Server: {r.headers.get('Server','')}",
             })
 
-        # Check for HTTP request smuggling potential
-        # Test: Content-Length vs Transfer-Encoding conflict
-        try:
-            smuggle_r = _sess.get(url, timeout=TIMEOUT,
-                                   headers={"Transfer-Encoding": "chunked",
-                                            "Content-Length": "5"})
-            if smuggle_r.status_code == 200:
-                add("http2_vulns", {
-                    "severity": "Medium",
-                    "confirmed": False,
-                    "title": "Potential HTTP Desync / Smuggling Vector",
-                    "description": "Server accepted conflicting Transfer-Encoding and Content-Length headers. This may enable HTTP request smuggling between frontend/backend proxy pairs.",
-                    "recommendation": "Normalize ambiguous requests at reverse proxy. Use same HTTP version throughout stack. Apply vendor security patches.",
-                    "url": url,
-                    "evidence": "GET with both TE:chunked and CL:5 → 200 OK",
-                })
-        except Exception: pass
+        # NOTE: a previous "TE:chunked + CL:5 GET → 200" heuristic was removed —
+        # a normal server ignores body-framing headers on a bodyless GET and
+        # returns 200, so it flagged every server. Real request-smuggling
+        # detection (time-based CL.TE/TE.CL) lives in http_request_smuggling_scan.
 
     except Exception as e:
         info(f"HTTP/2 scan error: {e}")
